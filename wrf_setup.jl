@@ -13,11 +13,12 @@ using Distributions
 include("waccm-utils.jl")
 include("wrf-utils.jl")
 include("L81-2.jl")
+include("ensemble_accuracy.jl")
 
 ######################################################################################
 ##
 ######################################################################################
-case = 10#rand(1:10)
+case = 7#rand(1:10)
 println("case = $case")
 wrf_ds = load_wrf_case(case)
 z = wrf_ds[:z]

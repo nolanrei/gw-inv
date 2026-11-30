@@ -3,69 +3,88 @@ using Dates
 using DimensionalData
 using Statistics
 
-function annulus_heatmap(x, nx; r0=5.0, ep=0.3, n=200, cmax=nothing)
-    nw = div(nx, 3)
+function speed_rings!(p, cs, r0)
+    θ = range(0, 2π, length=200)
+    for c in cs
+        r = c + r0
+        plot!(p, r .* cos.(θ), r .* sin.(θ); color=:gray, lw=0.5, ls=:dash, label=false)
+        annotate!(p, r/√2, r/√2, text("$c", 7, :gray, :left, :bottom))
+    end
+    return p
+end
 
+function splat_spectrum!(G::AbstractMatrix, c1d::AbstractRange, spec::AbstractVector, nx::Integer;
+                         c0=2.0, ep=1.0, nsig=4.0, normalize=true)
+    fill!(G, 0.0)
+    N, h, a = length(c1d), step(c1d), first(c1d)
+    ep2 = ep^2
+    nrm = (normalize ? ep2 / pi : one(ep2))
+    rad = nsig / (sqrt(2) * ep)
+    @inbounds for k in 1:div(nx, 3)
+        th, c, f = spec[3k-2], spec[3k-1] + c0, spec[3k]   # annulus shift
+        px, py = c*cos(th), c*sin(th)
+        i1 = max(1, floor(Int, (px - rad - a)/h) + 1); i2 = min(N, ceil(Int, (px + rad - a)/h) + 1)
+        j1 = max(1, floor(Int, (py - rad - a)/h) + 1); j2 = min(N, ceil(Int, (py + rad - a)/h) + 1)
+        for j in j1:j2, i in i1:i2
+            r2 = (c1d[i] - px)^2 + (c1d[j] - py)^2
+            G[i, j] += f * nrm * exp(-ep2 * r2)
+        end
+    end
+    return nothing
+end
+
+function annulus_heatmap(x, nx; r0=2.0, ep=2.0, n=200, cmax=nothing,
+                         normalize=true, clims=:auto, tick_step=5, kw...)
     if isnothing(cmax)
         cmax = maximum(x[2:3:nx-1])
     end
+    R = cmax + r0                                  # shifted radius of the fastest wave
 
-    # 1. Annulus map
-    rmap(r) = hypot(r,r0)
+    grid_1d = range(-R, R, length=n)
+    G = zeros(n, n)
+    splat_spectrum!(G, grid_1d, x, nx; c0=r0, ep=ep, normalize=normalize)
 
-    # 2. Extract wave dot coordinates (Cartesian) and weights
-    dots = zeros(nw, 2)
-    weights = zeros(nw)
-    for i = 1:nw
-        th = x[3i-2]
-        c  = rmap(x[3i-1])    # <-- maps to an annulus
-        dots[i, 1] = c * cos(th)
-        dots[i, 2] = c * sin(th)
-        weights[i] = x[3i] # Wave weight/amplitude
+    # NaN out the central hole and everything outside the disk (G is x-first)
+    for j in 1:n, i in 1:n
+        r2 = grid_1d[i]^2 + grid_1d[j]^2
+        (r2 < r0^2 || r2 > R^2) && (G[i, j] = NaN)
     end
 
-    # 3. Build 2D Cartesian grid spanning [-cmax, cmax]
-    grid_1d = range(-cmax, cmax, length=n)
-    map_2d = zeros(n, n)
-    ep2 = ep * ep
+    lims    = (-1.05R, 1.05R)
+    cs_tick = 0:tick_step:floor(Int, cmax)
+    tpos = vcat(-reverse(cs_tick .+ r0), cs_tick .+ r0)
+    tlab = string.(vcat(reverse(cs_tick), cs_tick))
 
-    # 3.5 NaN out central ring so it's never plotted
-    nanidxs = findall(grid_1d.^2 .+ (grid_1d').^2 .< r0^2)
-    map_2d[nanidxs] .= NaN
+    defaults = (aspect_ratio=:equal, color=:Blues, clims=clims,
+                xlims=lims, ylims=lims, xticks=(tpos, tlab), yticks=(tpos, tlab),
+                xlabel="c (m/s), eastward", ylabel="c (m/s), northward")
+    p = heatmap(grid_1d, grid_1d, permutedims(G); merge(defaults, kw)...)
+    return speed_rings!(p, cs_tick[2:end], r0)
+end
 
-    # 4. Evaluate RBF on Cartesian grid
-    for i in 1:n        # X index (columns)
-        x_val = grid_1d[i]
-        for j in 1:n    # Y index (rows)
-            y_val = grid_1d[j]
-            
-            # Mask out points outside the disk radius
-            if x_val^2 + y_val^2 > cmax^2
-                map_2d[j, i] = NaN
-                continue
-            end
+"""
+    annulus_points!(p, x, nx; r0=2.0, scale_by_flux=true, kw...)
 
-            # Accumulate RBF sum
-            val = 0.0
-            for k in 1:nw
-                dx = x_val - dots[k, 1]
-                dy = y_val - dots[k, 2]
-                r2 = dx*dx + dy*dy
-                val += weights[k] * exp(-ep2 * r2)
-            end
-            map_2d[j, i] = val
+Overlay waves (θ, c, f triples) as markers at the positions annulus_heatmap
+uses (radius c + r0). Negative c is folded to (θ+π, |c|). Marker size scales
+with sqrt(flux) unless scale_by_flux=false. Extra keywords go to scatter!.
+"""
+function annulus_points!(p, x, nx; r0=2.0, scale_by_flux=true, kw...)
+    nw = div(nx, 3)
+    nw == 0 && return p
+    px, py, f = zeros(nw), zeros(nw), zeros(nw)
+    for k in 1:nw
+        th, c, f[k] = x[3k-2], x[3k-1], x[3k]
+        if c < 0
+            th += π; c = -c
         end
+        px[k], py[k] = (c + r0) * cos(th), (c + r0) * sin(th)
     end
-
-    # 5. Plot Cartesian heatmap bounded into a clean circle
-    p = heatmap(grid_1d, grid_1d, map_2d, 
-                aspect_ratio = :equal, 
-                color = :Blues, 
-                xlims = (-cmax*1.05, cmax*1.05), 
-                ylims = (-cmax*1.05, cmax*1.05))
-
+    fmax = maximum(abs, f)
+    ms = scale_by_flux && fmax > 0 ? 4 .+ 6 .* sqrt.(abs.(f) ./ fmax) : 6
+    defaults = (color=:red, marker=:xcross, ms=ms, msw=2, label="truth")
+    scatter!(p, px, py; merge(defaults, kw)...)
     return p
-    
 end
 
 function rosette(x,nx)
@@ -179,6 +198,7 @@ function gaussian_rbf(xx,x,y,ep)
     nxx = size(xx,1)
     ny  = length(y)   # x and y should be the same length
     ep2 = ep*ep
+    norm0 = pi/ep2
 
     out = zeros(nxx)
     
@@ -187,7 +207,6 @@ function gaussian_rbf(xx,x,y,ep)
         for j = 1:ny
             xj = selectdim(x,1,j)
             r2 = sum(abs2, xxi.-xj)
-            norm0 = pi/ep2
             out[i] += y[j]*norm0*exp(-ep2*r2)
         end
     end
